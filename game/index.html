@@ -1,0 +1,411 @@
+<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<link rel="icon" href="data:,"><title>雾桥棋局 Mist Bridge Tactics</title>
+<style>
+ html,body{margin:0;background:#0b1220;color:#e8eef7;font-family:"Noto Sans CJK SC","Microsoft YaHei",sans-serif}
+ #wrap{width:1280px;margin:0 auto}canvas{display:block;background:#0e1626}
+</style></head><body><div id="wrap"><canvas id="c" width="1280" height="720"></canvas></div>
+<script>
+"use strict";
+// ===== 《雾桥棋局》回合制战棋：提灯小队在雾中长桥上推进 =====
+// 雾格中的敌人闪避 +40%（命中率写明在预报里）；提灯人半径 2 驱散雾格，
+// 驱散与击杀涨连击倍率。休闲不惩罚：可重开、医师可治疗、自动驾驶可代打。
+const W=1280,H=720,COLS=14,ROWS=6,CELL=62,BX=28,BY=150;
+function mulberry(seed){let a=seed>>>0;return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296}}
+const dist=(a,b)=>Math.abs(a.x-b.x)+Math.abs(a.y-b.y);
+const key=(x,y)=>x+","+y;
+
+const JOBS=[
+ {job:"提灯人",icon:"灯",hp:34,atk:8,def:3,move:4,range:2,lantern:2,color:"#ffd166",desc:"提灯半径2驱雾"},
+ {job:"弩手",icon:"弩",hp:28,atk:10,def:2,move:3,range:3,lantern:0,color:"#7bd3f7",desc:"射程3远程输出"},
+ {job:"盾卫",icon:"盾",hp:48,atk:7,def:5,move:3,range:1,lantern:0,color:"#a7e8a0",desc:"高血高防前排"},
+ {job:"医师",icon:"医",hp:28,atk:6,def:2,move:4,range:2,lantern:1,color:"#f7a8c4",desc:"治疗友军+14"},
+];
+const EKINDS=[
+ {job:"雾影",icon:"影",hp:15,atk:5,def:1,move:3,range:1,color:"#b39ddb"},
+ {job:"雾弩",icon:"雾",hp:13,atk:6,def:0,move:2,range:3,color:"#90a4c8"},
+ {job:"雾甲",icon:"甲",hp:24,atk:6,def:3,move:2,range:1,color:"#7e8fb3"},
+];
+
+let S=null;
+function newGame(seed){
+ const rnd=mulberry(seed);
+ const fog=new Set();
+ for(let x=0;x<COLS;x++)for(let y=0;y<ROWS;y++){
+   const p=x<3?0:(x<6?0.35:(x<10?0.6:0.78));
+   if(rnd()<p)fog.add(key(x,y));
+ }
+ const players=JOBS.map((j,i)=>({...j,side:"P",id:"P"+i,x:i%2,y:1+i,maxhp:j.hp,lv:1,moved:false,acted:false,alive:true}));
+ const spots=[[6,1],[7,4],[8,2],[9,0],[9,5],[10,3],[11,1],[11,4],[12,2],[13,0],[13,3],[12,5]];
+ const enemies=spots.map((s,i)=>{const k=EKINDS[i%3];const hp=k.hp+Math.floor(i/4)*3;
+   return {...k,side:"E",id:"E"+i,x:s[0],y:s[1],hp,maxhp:hp,lv:1,moved:false,acted:false,alive:true}});
+ S={seed,rnd,turn:1,phase:"player",players,enemies,fog,fogTotal:fog.size,dispelled:0,
+    combo:1,streak:0,bestStreak:0,kills:0,score:0,coins:60,view:"battle",
+    sel:null,target:null,log:["第 1 回合：点选单位 → 点蓝格移动 → 点敌人看预报再确认攻击。"],
+    over:null,upg:{}};
+ players.forEach(p=>S.upg[p.id]={atk:0,hp:0});
+ dispelAround();
+ return S;
+}
+function units(){return S.players.concat(S.enemies).filter(u=>u.alive)}
+function unitAt(x,y){return units().find(u=>u.x===x&&u.y===y)}
+function inFog(u){return S.fog.has(key(u.x,u.y))}
+function dispelAround(){
+ let n=0;
+ for(const p of S.players){if(!p.alive||!p.lantern)continue;
+  for(let x=0;x<COLS;x++)for(let y=0;y<ROWS;y++)
+   if(Math.abs(x-p.x)+Math.abs(y-p.y)<=p.lantern&&S.fog.delete(key(x,y)))n++;}
+ if(n>0){S.dispelled+=n;S.score+=Math.round(n*10*S.combo);
+   const ms=Math.floor(S.dispelled/10)-Math.floor((S.dispelled-n)/10);if(ms>0){S.streak+=ms;bumpCombo();}
+   S.log.unshift("提灯驱散雾格 +"+n+"（累计 "+S.dispelled+"/"+S.fogTotal+"）");}
+ return n;
+}
+function bumpCombo(){S.bestStreak=Math.max(S.bestStreak,S.streak);
+ S.combo=Math.min(3,1+0.2*S.streak);}
+function reachable(u){
+ const seen=new Map([[key(u.x,u.y),0]]);const q=[[u.x,u.y,0]];
+ while(q.length){const[x,y,d]=q.shift();if(d>=u.move)continue;
+  for(const[dx,dy]of[[1,0],[-1,0],[0,1],[0,-1]]){const nx=x+dx,ny=y+dy;
+   if(nx<0||ny<0||nx>=COLS||ny>=ROWS||seen.has(key(nx,ny)))continue;
+   const occ=unitAt(nx,ny);if(occ&&occ.side!==u.side)continue;
+   seen.set(key(nx,ny),d+1);q.push([nx,ny,d+1]);}}
+ // 不能停在别人身上
+ for(const k of[...seen.keys()]){const[x,y]=k.split(",").map(Number);
+   const occ=unitAt(x,y);if(occ&&occ!==u)seen.delete(k);}
+ return seen;
+}
+function forecast(att,def){
+ const dmg=Math.max(1,att.atk-def.def);
+ const hit=inFog(def)?55:95;               // 雾中闪避+40%
+ const canCounter=dist(att,def)<=def.range;
+ const counter=canCounter?Math.max(1,def.atk-att.def):0;
+ const counterHit=inFog(att)?55:95;
+ return{dmg,hit,counter,counterHit,lethal:dmg>=def.hp};
+}
+function doAttack(att,def){
+ const f=forecast(att,def);let txt="";
+ if(S.rnd()*100<f.hit){def.hp-=f.dmg;txt=att.job+" 命中 "+def.job+" -"+f.dmg+" 血（剩 "+Math.max(0,def.hp)+"）";}
+ else txt=att.job+" 攻击 "+def.job+" 被雾闪避！（命中率 "+f.hit+"%）";
+ S.log.unshift(txt);
+ if(def.hp<=0&&def.alive){def.alive=false;
+   if(att.side==="P"){S.kills++;S.streak++;bumpCombo();S.coins+=25;
+     const pts=Math.round(100*S.combo);S.score+=pts;
+     S.log.unshift("击杀 "+def.job+"！连击 x"+S.combo.toFixed(1)+" 得分 +"+pts+" 金币 +25");}
+ }else if(f.counter>0&&def.alive){
+   if(S.rnd()*100<f.counterHit){att.hp-=f.counter;
+     S.log.unshift(def.job+" 反击 "+att.job+" -"+f.counter+" 血（剩 "+Math.max(0,att.hp)+"）");
+     if(att.hp<=0&&att.alive){att.alive=false;
+       if(def.side==="P"&&att.side==="E"){S.kills++;S.streak++;bumpCombo();S.coins+=25;S.score+=Math.round(100*S.combo);}}}
+   else S.log.unshift(def.job+" 反击落空（命中率 "+f.counterHit+"%）");
+ }
+ att.acted=true;checkOver();
+}
+function doHeal(med,ally){ally.hp=Math.min(ally.maxhp,ally.hp+14);med.acted=true;
+ S.log.unshift("医师治疗 "+ally.job+" +14 血（"+ally.hp+"/"+ally.maxhp+"）");S.score+=20;}
+function checkOver(){
+ if(S.enemies.every(e=>!e.alive)){S.over="win";
+   S.score+=Math.max(0,(16-S.turn))*50+S.players.filter(p=>p.alive).length*100;}
+ else if(S.players.every(p=>!p.alive))S.over="lose";
+}
+function enemyPhase(){
+ for(const e of S.enemies){if(!e.alive||S.over)continue;
+  const targets=S.players.filter(p=>p.alive);if(!targets.length)break;
+  targets.sort((a,b)=>dist(e,a)-dist(e,b));const t=targets[0];
+  if(dist(e,t)>e.range){const reach=reachable(e);let best=null,bd=1e9;
+    for(const k of reach.keys()){const[x,y]=k.split(",").map(Number);
+      const d=Math.abs(x-t.x)+Math.abs(y-t.y);if(d<bd){bd=d;best=[x,y];}}
+    if(best){e.x=best[0];e.y=best[1];}}
+  const inRange=S.players.filter(p=>p.alive&&dist(e,p)<=e.range)
+    .sort((a,b)=>dist(e,a)-dist(e,b));
+  if(inRange.length)doAttack(e,inRange[0]);
+ }
+ S.turn++;S.players.forEach(p=>{p.moved=false;p.acted=false});
+ S.sel=null;S.target=null;
+ if(!S.over)S.log.unshift("第 "+S.turn+" 回合：我方行动。");
+ checkOver();
+}
+// 贪心自动驾驶：一回合内每单位选最优（治疗>击杀>高伤>推进驱雾）
+function autoPlayerTurn(){
+ for(const p of S.players){if(!p.alive||p.acted||S.over)continue;
+  if(p.job==="医师"){const hurt=S.players.filter(a=>a.alive&&a.hp<a.maxhp-8&&dist(p,a)<=2);
+    if(hurt.length){doHeal(p,hurt.sort((a,b)=>a.hp-b.hp)[0]);continue;}}
+  const reach=reachable(p);let best=null;
+  for(const k of reach.keys()){const[x,y]=k.split(",").map(Number);
+   for(const e of S.enemies){if(!e.alive)continue;
+     const d=Math.abs(x-e.x)+Math.abs(y-e.y);if(d>p.range)continue;
+     const f=forecast({...p,x,y},e);
+     let fogN=0;if(p.lantern)for(const fk of S.fog){const[fx,fy]=fk.split(",").map(Number);
+       if(Math.abs(fx-x)+Math.abs(fy-y)<=p.lantern)fogN++;}
+     const val=f.dmg*(f.hit/100)+(f.lethal?50:0)-f.counter*0.5+fogN*2+x*0.3;
+     if(!best||val>best.val)best={x,y,e,val};}
+  }
+  if(best){p.x=best.x;p.y=best.y;p.moved=true;dispelAround();
+    if(best.e.alive&&dist(p,best.e)<=p.range)doAttack(p,best.e);continue;}
+  // 无可攻击目标：向最近敌人/雾推进，优先能驱雾的位置
+  const foes=S.enemies.filter(e=>e.alive);if(!foes.length)break;
+  let bp=null,bv=-1e9;
+  for(const k of reach.keys()){const[x,y]=k.split(",").map(Number);
+    const nd=Math.min(...foes.map(e=>Math.abs(x-e.x)+Math.abs(y-e.y)));
+    let fogN=0;if(p.lantern)for(const fk of S.fog){const[fx,fy]=fk.split(",").map(Number);
+      if(Math.abs(fx-x)+Math.abs(fy-y)<=p.lantern)fogN++;}
+    const v=-nd*10+fogN*7+x;
+    if(v>bv){bv=v;bp=[x,y];}}
+  if(bp){p.x=bp[0];p.y=bp[1];p.moved=true;dispelAround();}
+  // 移动后若有目标在射程内就打
+  const inR=S.enemies.filter(e=>e.alive&&dist(p,e)<=p.range);
+  if(inR.length&&!p.acted)doAttack(p,inR.sort((a,b)=>a.hp-b.hp)[0]);
+  else p.acted=true;
+ }
+}
+function autoplay(seed,maxTurns){
+ newGame(seed);let guard=0;
+ while(!S.over&&S.turn<=(maxTurns||40)&&guard++<80){autoPlayerTurn();if(!S.over)enemyPhase();}
+ return{seed,win:S.over==="win",over:S.over,turns:S.turn,kills:S.kills,
+   dispelled:S.dispelled,fogTotal:S.fogTotal,score:S.score,coins:S.coins,
+   bestStreak:S.bestStreak,combo:+S.combo.toFixed(1),
+   playersAlive:S.players.filter(p=>p.alive).length,
+   playerHp:S.players.reduce((s,p)=>s+Math.max(0,p.hp),0)};
+}
+window.__autoplay=autoplay;
+
+// ===== 渲染 =====
+const cv=document.getElementById("c"),ctx=cv.getContext("2d");
+function rr(x,y,w,h,r){ctx.beginPath();ctx.roundRect(x,y,w,h,r)}
+function txt(s,x,y,size,color,align,bold){ctx.font=(bold?"700 ":"")+size+"px 'Noto Sans CJK SC','Microsoft YaHei',sans-serif";
+ ctx.fillStyle=color||"#e8eef7";ctx.textAlign=align||"left";ctx.textBaseline="middle";ctx.fillText(s,x,y);}
+function panel(x,y,w,h){rr(x,y,w,h,10);ctx.fillStyle="rgba(18,28,48,.92)";ctx.fill();
+ ctx.strokeStyle="#33507e";ctx.lineWidth=1.5;ctx.stroke();}
+const apLeft=()=>S.players.filter(p=>p.alive&&!p.acted).length;
+const hpSum=a=>a.reduce((s,u)=>s+Math.max(0,u.hp),0);
+const hpMax=a=>a.reduce((s,u)=>s+u.maxhp,0);
+
+function drawHUD(){
+ const g=ctx.createLinearGradient(0,0,0,H);g.addColorStop(0,"#12203c");g.addColorStop(1,"#0b1220");
+ ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+ txt("雾桥棋局",28,34,34,"#ffd166","left",true);
+ txt("MIST BRIDGE TACTICS · 提灯驱雾 · 回合战棋",210,38,15,"#9fb6d8");
+ // 连击倍率常驻大徽章
+ rr(1010,10,242,58,12);ctx.fillStyle="#3a2a08";ctx.fill();ctx.strokeStyle="#ffd166";ctx.lineWidth=2;ctx.stroke();
+ txt("连击倍率",1030,30,15,"#ffd166");txt("×"+S.combo.toFixed(1),1160,40,38,"#ffd166","center",true);
+ txt("连击 "+S.streak,1030,54,14,"#ffe9b0");
+ const items=[["回合",S.turn],["行动点",apLeft()+"/"+S.players.filter(p=>p.alive).length],
+  ["我方血量",hpSum(S.players)+"/"+hpMax(S.players)],
+  ["敌方血量",hpSum(S.enemies)+"/"+hpMax(S.enemies)],
+  ["已驱散雾格",S.dispelled+"/"+S.fogTotal],
+  ["剩余敌人",S.enemies.filter(e=>e.alive).length],
+  ["金币",S.coins],["分数",S.score]];
+ items.forEach((it,i)=>{const x=28+i*121;panel(x,78,112,46);
+   txt(it[0],x+56,92,13,"#9fb6d8","center");txt(""+it[1],x+56,112,21,"#fff","center",true);});
+ const tabs=[["battle","① 战斗"],["map","② 布阵地图"],["roster","③ 名册升级"],["victory","④ 结算"]];
+ tabs.forEach((t,i)=>{const x=1010+i*0;}); // tabs drawn in side panel instead
+}
+function drawBoard(ox,oy,cell,mini){
+ // 桥面
+ for(let x=0;x<COLS;x++)for(let y=0;y<ROWS;y++){
+   const px=ox+x*cell,py=oy+y*cell;
+   ctx.fillStyle=(x+y)%2?"#233a5e":"#1d3252";ctx.fillRect(px,py,cell-2,cell-2);
+   if(S.fog.has(key(x,y))){ctx.fillStyle="rgba(170,190,220,.55)";ctx.fillRect(px,py,cell-2,cell-2);
+     if(!mini)txt("雾",px+cell/2,py+cell/2,15,"rgba(240,246,255,.75)","center");}
+ }
+ // 桥栏
+ ctx.fillStyle="#8a6b3f";ctx.fillRect(ox-4,oy-10,COLS*cell+6,6);ctx.fillRect(ox-4,oy+ROWS*cell+4,COLS*cell+6,6);
+ // 提灯范围
+ for(const p of S.players){if(!p.alive||!p.lantern)continue;
+   ctx.strokeStyle="rgba(255,209,102,.5)";ctx.lineWidth=2;
+   ctx.beginPath();ctx.arc(ox+p.x*cell+cell/2,oy+p.y*cell+cell/2,p.lantern*cell*0.92,0,7);ctx.stroke();}
+ if(!mini&&S.sel&&!S.sel.moved){const reach=reachable(S.sel);
+   for(const k of reach.keys()){const[x,y]=k.split(",").map(Number);
+     ctx.fillStyle="rgba(80,180,255,.38)";ctx.fillRect(ox+x*cell,oy+y*cell,cell-2,cell-2);}}
+ if(!mini&&S.sel){ // 攻击范围红框
+   for(const e of S.enemies){if(e.alive&&dist(S.sel,e)<=S.sel.range){
+     ctx.strokeStyle="#ff6b6b";ctx.lineWidth=3;
+     ctx.strokeRect(ox+e.x*cell+1,oy+e.y*cell+1,cell-4,cell-4);}}}
+ for(const u of units()){
+   const px=ox+u.x*cell+cell/2,py=oy+u.y*cell+cell/2,r=cell*0.38;
+   const hidden=u.side==="E"&&inFog(u);
+   ctx.beginPath();ctx.arc(px,py,r,0,7);
+   ctx.fillStyle=hidden?"rgba(120,135,165,.75)":u.color;ctx.fill();
+   ctx.lineWidth=(S.sel===u||S.target===u)?4:2;
+   ctx.strokeStyle=S.sel===u?"#fff":(S.target===u?"#ff6b6b":"#0b1220");ctx.stroke();
+   txt(hidden?"?":u.icon,px,py-(mini?0:6),mini?13:20,"#12203c","center",true);
+   if(!mini){txt(Math.max(0,u.hp)+"/"+u.maxhp,px,py+15,12,"#12203c","center",true);
+     // 血条
+     ctx.fillStyle="#0b1220";ctx.fillRect(px-r,py+r+2,r*2,6);
+     ctx.fillStyle=u.side==="P"?"#7be495":"#ff8a8a";
+     ctx.fillRect(px-r,py+r+2,r*2*Math.max(0,u.hp)/u.maxhp,6);
+     if(u.side==="P"&&u.acted)txt("已行动",px,py-r-8,11,"#9fb6d8","center");}
+ }
+}
+function drawSide(){
+ const x=920;panel(x,140,332,544);
+ const tabs=[["battle","战斗"],["map","地图"],["roster","名册"],["victory","结算"]];
+ tabs.forEach((t,i)=>{const bx=x+12+i*79;rr(bx,152,72,34,8);
+   ctx.fillStyle=S.view===t[0]?"#ffd166":"#22365a";ctx.fill();
+   txt(t[1],bx+36,170,16,S.view===t[0]?"#12203c":"#cfe0f5","center",true);});
+ if(S.sel){const p=S.sel;
+   txt(p.job+"  Lv."+p.lv,x+16,212,22,p.color,"left",true);
+   txt("血 "+Math.max(0,p.hp)+"/"+p.maxhp+"  攻 "+p.atk+"  防 "+p.def,x+16,240,16);
+   txt("移动 "+p.move+"  射程 "+p.range+(p.lantern?"  提灯半径 "+p.lantern:""),x+16,264,16);
+   txt(p.desc,x+16,288,14,"#9fb6d8");
+ }
+ if(S.sel&&S.target){const f=forecast(S.sel,S.target);const t=S.target;
+   panel(x+12,306,308,128);
+   txt("伤害预报 → "+t.job+(inFog(t)?"（雾中）":""),x+24,328,18,"#ff9d9d","left",true);
+   txt("伤害 "+f.dmg+"   命中率 "+f.hit+"%"+(inFog(t)?"（雾闪避+40%）":""),x+24,356,17);
+   txt("敌血 "+t.hp+" → "+Math.max(0,t.hp-f.dmg)+(f.lethal?"  可击杀！":""),x+24,382,17,f.lethal?"#7be495":"#e8eef7");
+   txt("反击 "+(f.counter?f.counter+" 伤害 / 命中 "+f.counterHit+"%":"无（超出其射程）"),x+24,408,16,"#ffd166");
+ }else{
+   txt("雾中敌人闪避 +40%（命中 55%）",x+16,322,15,"#cfe0f5");
+   txt("提灯人/医师靠近即可驱散雾格，",x+16,346,15,"#cfe0f5");
+   txt("驱散与击杀涨连击倍率（上限 ×3.0）。",x+16,370,15,"#cfe0f5");
+ }
+ // 按钮
+ const btns=[["attack","确认攻击",!!(S.sel&&S.target&&!S.sel.acted)],
+             ["end","结束回合",!S.over],["auto","自动驾驶",!S.over],["restart","重开一局",true]];
+ btns.forEach((b,i)=>{const bx=x+12+(i%2)*158,by=448+Math.floor(i/2)*52;
+   rr(bx,by,150,42,9);ctx.fillStyle=b[2]?(b[0]==="attack"?"#c0392b":"#2e5aa8"):"#33415c";ctx.fill();
+   txt(b[1],bx+75,by+22,17,"#fff","center",true);b.push(bx,by);});
+ S._btns=btns;
+ txt("战况",x+16,562,15,"#9fb6d8","left",true);
+ S.log.slice(0,2).forEach((l,i)=>txt(l.slice(0,24),x+16,586+i*20,13,"#cfe0f5"));
+ if(S.over)txt(S.over==="win"?"胜利！雾桥已通":"小队倒下…点重开再来",x+166,640,18,"#ffd166","center",true);
+}
+function drawBattle(){
+ drawBoard(BX,BY,CELL,false);
+ txt("点选单位 → 蓝格移动 → 红框敌人看预报 → 确认攻击；提灯黄圈内雾格被驱散",28,548,16,"#cfe0f5");
+ // 我方单位条
+ S.players.forEach((p,i)=>{const x=28+i*222;panel(x,566,212,64);
+   txt(p.icon+" "+p.job+" Lv."+p.lv,x+12,584,17,p.color,"left",true);
+   txt("血"+Math.max(0,p.hp)+"/"+p.maxhp+" 攻"+p.atk+" 防"+p.def+" 移"+p.move+" 程"+p.range,x+12,608,14);
+   txt(p.alive?(p.acted?"已行动":"可行动"):"倒下",x+196,584,13,p.acted?"#8fa5c4":"#7be495","right",true);});
+ txt("种子 "+S.seed+" · 雾格总数 "+S.fogTotal+" · 击杀 "+S.kills+" · 最高连击 "+S.bestStreak,28,656,14,"#8fa5c4");
+ drawSide();
+}
+function zones(){const zs=[];const names=["桥头","雾段一","雾段二","桥尾"];
+ for(let z=0;z<4;z++){const x0=z*4,x1=Math.min(COLS,x0+4);let fog=0,cells=0;
+  for(let x=x0;x<x1;x++)for(let y=0;y<ROWS;y++){cells++;if(S.fog.has(key(x,y)))fog++;}
+  const foes=S.enemies.filter(e=>e.alive&&e.x>=x0&&e.x<x1);
+  zs.push({name:names[z],x0,x1,fog,cells,foes:foes.length,
+    foeHp:foes.reduce((s,e)=>s+e.hp,0),reward:foes.length*25+fog*10});}
+ return zs;}
+function drawMap(){
+ txt("布阵地图 · 整桥全景（左→右推进）",28,152,24,"#ffd166","left",true);
+ drawBoard(28,190,62,true);
+ zones().forEach((z,i)=>{const x=28+i*222;panel(x,586,212,98);
+   txt(z.name+"（列 "+(z.x0+1)+"–"+z.x1+"）",x+12,604,17,"#ffd166","left",true);
+   txt("雾格 "+z.fog+"/"+z.cells+"（"+Math.round(z.fog/z.cells*100)+"%）",x+12,628,15);
+   txt("敌人 "+z.foes+" 名 · 总血 "+z.foeHp,x+12,650,15);
+   txt("预期奖励 ≈ "+z.reward+"（金币+分数）",x+12,672,14,"#7be495");});
+ drawSide();
+}
+function drawRoster(){
+ txt("单位名册 + 升级（金币 "+S.coins+"，击杀 +25 金币）",28,152,24,"#ffd166","left",true);
+ S.players.forEach((p,i)=>{const y=186+i*104;panel(28,y,868,92);
+   ctx.beginPath();ctx.arc(78,y+46,30,0,7);ctx.fillStyle=p.color;ctx.fill();
+   txt(p.icon,78,y+47,26,"#12203c","center",true);
+   txt(p.job+"  Lv."+p.lv,126,y+26,22,p.color,"left",true);
+   txt("血 "+Math.max(0,p.hp)+"/"+p.maxhp+"   攻 "+p.atk+"   防 "+p.def+"   移 "+p.move+"   射程 "+p.range+(p.lantern?"   提灯半径 "+p.lantern:""),126,y+56,18);
+   txt(p.desc+" · 已升级 攻+"+S.upg[p.id].atk+" 血+"+S.upg[p.id].hp*6,126,y+80,14,"#9fb6d8");
+   const c1=40+S.upg[p.id].atk*20,c2=40+S.upg[p.id].hp*20;
+   rr(640,y+14,118,64,9);ctx.fillStyle=S.coins>=c1?"#2e5aa8":"#33415c";ctx.fill();
+   txt("攻击 +1",699,y+36,16,"#fff","center",true);txt(c1+" 金币",699,y+58,14,"#ffd166","center");
+   rr(768,y+14,118,64,9);ctx.fillStyle=S.coins>=c2?"#2e7a4f":"#33415c";ctx.fill();
+   txt("血量 +6",827,y+36,16,"#fff","center",true);txt(c2+" 金币",827,y+58,14,"#ffd166","center");
+   p._up=[640,y+14,768,y+14,c1,c2];
+ });
+ txt("升级即时生效；休闲不惩罚，输了可一键重开一局。",28,622,15,"#9fb6d8");
+ drawSide();
+}
+function grade(){if(S.over!=="win")return"—";
+ const s=S.score;return s>=3400?"S":s>=3000?"A":s>=2400?"B":"C";}
+function drawVictory(){
+ txt(S.over==="win"?"胜利结算 · 雾桥已通":"结算",28,158,30,"#ffd166","left",true);
+ const rows=[["回合数",S.turn],["驱散雾格",S.dispelled+" / "+S.fogTotal],
+  ["击杀敌人",S.kills+" / "+S.enemies.length],["最高连击（倍率上限 ×3.0）",S.bestStreak],
+  ["存活单位",S.players.filter(p=>p.alive).length+" / 4"],
+  ["我方剩余血量",hpSum(S.players)+" / "+hpMax(S.players)],
+  ["金币",S.coins],["总分",S.score],["评级",grade()]];
+ rows.forEach((r,i)=>{const x=28+(i%3)*296,y=196+Math.floor(i/3)*118;panel(x,y,280,100);
+   txt(r[0],x+140,y+30,16,"#9fb6d8","center");
+   txt(""+r[1],x+140,y+66,r[0]==="评级"?44:32,r[0]==="评级"?"#ffd166":"#fff","center",true);});
+ txt("计分：驱散雾格 10 分/格、击杀 100 分，均乘连击倍率；速胜与存活另有奖励。点「重开一局」再战。",28,586,16,"#cfe0f5");
+ drawSide();
+}
+function draw(){drawHUD();
+ if(S.view==="battle")drawBattle();else if(S.view==="map")drawMap();
+ else if(S.view==="roster")drawRoster();else drawVictory();}
+
+// ===== 交互 =====
+cv.addEventListener("click",ev=>{
+ const r=cv.getBoundingClientRect();
+ const mx=(ev.clientX-r.left)*1280/r.width,my=(ev.clientY-r.top)*720/r.height;
+ const tabs=["battle","map","roster","victory"];
+ for(let i=0;i<4;i++){const bx=932+i*79;if(mx>=bx&&mx<bx+72&&my>=152&&my<186){S.view=tabs[i];draw();return;}}
+ if(S.view==="roster"){for(const p of S.players){if(!p._up)continue;
+   const[ax,ay,hx,hy,c1,c2]=p._up;
+   if(mx>=ax&&mx<ax+118&&my>=ay&&my<ay+64&&S.coins>=c1){S.coins-=c1;p.atk++;p.lv++;S.upg[p.id].atk++;draw();return;}
+   if(mx>=hx&&mx<hx+118&&my>=hy&&my<hy+64&&S.coins>=c2){S.coins-=c2;p.maxhp+=6;p.hp+=6;p.lv++;S.upg[p.id].hp++;draw();return;}}}
+ for(const b of (S._btns||[])){const bx=b[3],by=b[4];
+   if(mx>=bx&&mx<bx+150&&my>=by&&my<by+42&&b[2]){
+     if(b[0]==="attack"&&S.sel&&S.target){doAttack(S.sel,S.target);S.target=null;}
+     if(b[0]==="end"){enemyPhase();}
+     if(b[0]==="auto"){let g=0;while(!S.over&&g++<40){autoPlayerTurn();if(!S.over)enemyPhase();}S.view=S.over?"victory":"battle";}
+     if(b[0]==="restart"){newGame(S.seed+1);}
+     draw();return;}}
+ if(S.view!=="battle"||S.over)return;
+ const gx=Math.floor((mx-BX)/CELL),gy=Math.floor((my-BY)/CELL);
+ if(gx<0||gy<0||gx>=COLS||gy>=ROWS)return;
+ const u=unitAt(gx,gy);
+ if(u&&u.side==="P"){S.sel=u;S.target=null;draw();return;}
+ if(S.sel&&u&&u.side==="E"){
+   if(S.sel.job==="医师"&&false){}
+   S.target=u;draw();return;}
+ if(S.sel&&!S.sel.moved&&reachable(S.sel).has(key(gx,gy))){
+   S.sel.x=gx;S.sel.y=gy;S.sel.moved=true;dispelAround();draw();return;}
+});
+window.addEventListener("keydown",e=>{
+ const m={"1":"battle","2":"map","3":"roster","4":"victory"};
+ if(m[e.key]){S.view=m[e.key];draw();}
+ if(e.key===" "){e.preventDefault();if(!S.over){enemyPhase();draw();}}
+});
+
+// ===== 截图定格：真实模拟后冻结，数字全部来自模拟 =====
+const q=new URLSearchParams(location.search);
+const seed=parseInt(q.get("seed")||"7",10);
+const shot=q.get("shot");
+newGame(seed);
+if(shot==="battle"){
+  // 自动打 3 回合推进到桥中段，再选一个能攻击的单位定格预报
+  for(let i=0;i<2&&!S.over;i++){autoPlayerTurn();if(!S.over)enemyPhase();}
+  S.players.forEach(p=>{p.moved=false;p.acted=false});
+  outer:for(const p of S.players){if(!p.alive)continue;
+    const reach=reachable(p);
+    for(const k of reach.keys()){const[x,y]=k.split(",").map(Number);
+      for(const e of S.enemies){if(e.alive&&Math.abs(x-e.x)+Math.abs(y-e.y)<=p.range){
+        p.x=x;p.y=y;dispelAround();S.sel=p;S.target=e;break outer;}}}}
+  if(!S.sel){S.sel=S.players.find(p=>p.alive);
+    S.target=S.enemies.find(e=>e.alive)||null;}
+  S.view="battle";
+}else if(shot==="map"){
+  for(let i=0;i<2&&!S.over;i++){autoPlayerTurn();if(!S.over)enemyPhase();}
+  S.view="map";
+}else if(shot==="roster"){
+  for(let i=0;i<3&&!S.over;i++){autoPlayerTurn();if(!S.over)enemyPhase();}
+  // 用真实赚到的金币做两次升级展示
+  const p=S.players[1];if(S.coins>=40){S.coins-=40;p.atk++;p.lv++;S.upg[p.id].atk++;}
+  const p2=S.players[2];if(S.coins>=40){S.coins-=40;p2.maxhp+=6;p2.hp+=6;p2.lv++;S.upg[p2.id].hp++;}
+  S.view="roster";
+}else if(shot==="victory"){
+  let g=0;while(!S.over&&g++<60){autoPlayerTurn();if(!S.over)enemyPhase();}
+  S.view="victory";
+}
+window.__state=()=>({view:S.view,turn:S.turn,over:S.over,kills:S.kills,
+ dispelled:S.dispelled,fogTotal:S.fogTotal,score:S.score,coins:S.coins,
+ combo:+S.combo.toFixed(1),streak:S.streak,bestStreak:S.bestStreak,
+ enemiesLeft:S.enemies.filter(e=>e.alive).length,
+ playerHp:hpSum(S.players),enemyHp:hpSum(S.enemies),
+ sel:S.sel?S.sel.job:null,target:S.target?S.target.job:null,
+ forecast:(S.sel&&S.target)?forecast(S.sel,S.target):null});
+try{draw();}catch(err){window.__err=String(err&&err.stack||err);}
+window.__shotReady=true;
+</script></body></html>
